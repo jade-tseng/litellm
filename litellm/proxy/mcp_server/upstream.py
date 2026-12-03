@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
+from itertools import chain
 from typing import Final
 
 import httpx2
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.mcp_client.client import MCPClient, MCPSigV4Auth
 from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.core import proxy_settings
+from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback, SamplingCallback
 from litellm.proxy.mcp_server.mcp_debug import record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import resolve_mcp_auth, resolved_token_header
@@ -94,6 +101,66 @@ def to_server_spec_fail_closed(server: MCPServer) -> ServerSpec | None:
     return spec
 
 
+_OBJECTS: Final = TypeAdapter(list[object])
+
+
+def _claim_words(value: object) -> tuple[str, ...]:
+    match value:
+        case str():
+            return tuple(value.split())
+        case list():
+            return tuple(word for word in _OBJECTS.validate_python(value) if isinstance(word, str))
+        case _:
+            return ()
+
+
+def _granted_scopes(claims: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(chain.from_iterable(_claim_words(claims.get(claim)) for claim in ("scope", "scp", "roles")))
+
+
+def _audiences(server: MCPServer, token: str) -> tuple[str, ...]:
+    if server.accepted_audiences:
+        return server.accepted_audiences
+    claims: Final = proxy_jwt.unverified_claims(token)
+    return _claim_words(claims.get("aud")) if claims else ()
+
+
+async def _forwarded_token_refusal(server: MCPServer, credential: str | None) -> MCPUpstreamAuthError | None:
+    if not (server.is_client_forwarded_token and (server.accepted_audiences or server.accepted_scopes)):
+        return None
+    scheme, _, token = (credential or "").partition(" ")
+    verified: Final = (
+        await proxy_jwt.verify_assertion(proxy_settings(), token, _audiences(server, token), ("exp",))
+        if scheme.lower() == "bearer" and token
+        else proxy_jwt.AssertionRejection(reason="no bearer token")
+    )
+    if isinstance(verified, proxy_jwt.AssertionRejection):
+        verbose_proxy_logger.info("MCP server %s refused a forwarded token: %s", server.server_id, verified.reason)
+        return MCPUpstreamAuthError(401, 'Bearer error="invalid_token"', server.name, server_id=server.server_id)
+    if not server.accepted_scopes or _granted_scopes(verified) & frozenset(server.accepted_scopes):
+        return None
+    verbose_proxy_logger.info(
+        "MCP server %s refused a forwarded token with none of its accepted scopes", server.server_id
+    )
+    return MCPUpstreamAuthError(
+        403, None, server.name, required_scope=" ".join(server.accepted_scopes), server_id=server.server_id
+    )
+
+
+async def check_forwarded_token(server: MCPServer, credential: str | None) -> None:
+    if refusal := await _forwarded_token_refusal(server, credential):
+        raise refusal
+
+
+def warn_if_claims_unenforced(server: MCPServer) -> None:
+    if (server.accepted_audiences or server.accepted_scopes) and not server.is_client_forwarded_token:
+        verbose_proxy_logger.warning(
+            "MCP server %s ignores accepted_audiences and accepted_scopes: only true_passthrough and "
+            "oauth_delegate servers forward the caller's JWT, and other credentials have no audience or scopes",
+            server.name,
+        )
+
+
 async def resolve_upstream_auth(
     *,
     server: MCPServer,
@@ -110,6 +177,7 @@ async def resolve_upstream_auth(
     (authorization_code's browser-OAuth 401, token_exchange's RFC 9728 challenge) or maps any
     other ``CredError`` onto its public HTTP status; it never returns an error as a value.
     """
+    await check_forwarded_token(server, subject_token)
     match await resolve_credentials_with_source(provider, to_subject(user_api_key_auth, subject_token), spec):
         case Ok(credential):
             auth: Final = credential.auth
@@ -277,6 +345,7 @@ async def prepare_upstream_client(
             ),
             for_tool_listing=for_tool_listing,
         )
+    await check_forwarded_token(server, take_forwarded_authorization(extra_headers)[0])
     aws_auth: Final = (
         MCPSigV4Auth(
             aws_access_key_id=server.aws_access_key_id,
