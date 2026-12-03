@@ -580,8 +580,16 @@ def _reset_record(field: BudgetPeriodField, entity_id: str, closed: datetime) ->
 
 def _key_reset(token: str, spend_decrement: float, expected: datetime) -> _RowReset[LiteLLM_VerificationToken]:
     return _RowReset(
-        LiteLLM_VerificationToken(token=token, budget_reset_at=_NEXT, spend=0.0), spend_decrement, expected
+        LiteLLM_VerificationToken(
+            token=token, budget_reset_at=_NEXT, spend=0.0, max_budget=100.0, budget_duration="30d"
+        ),
+        spend_decrement,
+        expected,
     )
+
+
+def _team_snapshot(team_id: str) -> LiteLLM_TeamTable:
+    return LiteLLM_TeamTable(team_id=team_id, budget_reset_at=_NEXT, spend=0.0, max_budget=100.0, budget_duration="30d")
 
 
 async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_period(
@@ -593,13 +601,31 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
     monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
     monkeypatch.setattr(litellm, "budget_rollover", False)
     with proxy.scenario() as scenario:
-        names: Final = ("reset", "zero", "admin", "forged", "copied", "mismatch", "rolled_back", "old_worker")
+        names: Final = (
+            "reset",
+            "zero",
+            "zero_duration_changed",
+            "admin",
+            "budget_changed",
+            "forged",
+            "copied",
+            "mismatch",
+            "rolled_back",
+            "old_worker",
+        )
         keys: Final = {name: sha256(scenario.key().encode()).hexdigest() for name in names}
         for name, token in keys.items():
             write_rows(
-                "UPDATE \"LiteLLM_VerificationToken\" SET spend = %s, total_spend = 0, budget_duration = '30d', "
-                "budget_reset_at = %s, metadata = %s::jsonb WHERE token = %s",
-                ("0" if name == "zero" else "99", "2030-01-01T00:00:00", _UNRELATED_METADATA, token),
+                'UPDATE "LiteLLM_VerificationToken" SET spend = %s, total_spend = 0, budget_duration = %s, '
+                "max_budget = %s, budget_reset_at = %s, metadata = %s::jsonb WHERE token = %s",
+                (
+                    "0" if name.startswith("zero") else "99",
+                    "7d" if name == "zero_duration_changed" else "30d",
+                    "200" if name == "budget_changed" else "100",
+                    "2030-01-01T00:00:00",
+                    _UNRELATED_METADATA,
+                    token,
+                ),
             )
         write_rows(
             'UPDATE "LiteLLM_VerificationToken" SET budget_reset_at = %s WHERE token = %s',
@@ -633,6 +659,8 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
                 (
                     _key_reset(keys["reset"], 99.0, _CLOSED),
                     _key_reset(keys["zero"], 0.0, _CLOSED),
+                    _key_reset(keys["zero_duration_changed"], 0.0, _CLOSED),
+                    _key_reset(keys["budget_changed"], 99.0, _CLOSED),
                     _key_reset(keys["mismatch"], 99.0, _EARLIER),
                 )
             )
@@ -644,6 +672,8 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
                         budget_reset_at=_NEXT,
                         spend_decrement=99.0,
                         expected_reset_at=_CLOSED,
+                        expected_max_budget=100.0,
+                        expected_budget_duration="30d",
                         reset_record=_reset_record("key_list_transactions", keys["rolled_back"], _CLOSED),
                     )
                     raise RuntimeError("the reset batch fails before it commits")
@@ -663,7 +693,9 @@ async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_
         assert {name: row["spend"] for name, row in spend.items()} == {
             "reset": 0.0,
             "zero": 0.0,
+            "zero_duration_changed": 2.0,
             "admin": 101.0,
+            "budget_changed": 101.0,
             "forged": 101.0,
             "copied": 101.0,
             "mismatch": 101.0,
@@ -737,21 +769,10 @@ async def test_users_and_teams_keep_late_charges_unless_a_plain_reset_signed_the
             )
             plain_teams: Final = tuple(team for name, team in teams.items() if name != "rollover")
             await job._write_team_reset_updates(
-                tuple(
-                    _RowReset(LiteLLM_TeamTable(team_id=team, budget_reset_at=_NEXT, spend=0.0), 99.0, _CLOSED)
-                    for team in plain_teams
-                )
+                tuple(_RowReset(_team_snapshot(team), 99.0, _CLOSED) for team in plain_teams)
             )
             monkeypatch.setattr(litellm, "budget_rollover", True)
-            await job._write_team_reset_updates(
-                (
-                    _RowReset(
-                        LiteLLM_TeamTable(team_id=teams["rollover"], budget_reset_at=_NEXT, spend=0.0),
-                        99.0,
-                        _CLOSED,
-                    ),
-                )
-            )
+            await job._write_team_reset_updates((_RowReset(_team_snapshot(teams["rollover"]), 99.0, _CLOSED),))
             monkeypatch.setattr(litellm, "budget_rollover", False)
             await _flush_late_charges(client, users=(plain_user, credit_user), teams=tuple(teams.values()))
 
