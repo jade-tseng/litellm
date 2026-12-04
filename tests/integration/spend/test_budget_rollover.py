@@ -811,13 +811,13 @@ async def test_a_metadata_replacement_keeps_the_reset_record_a_reset_wrote_aroun
         token: Final = sha256(scenario.key().encode()).hexdigest()
         team: Final = scenario.team()
         write_rows(
-            "UPDATE \"LiteLLM_VerificationToken\" SET spend = 99, budget_duration = '30d', budget_reset_at = %s, "
-            "metadata = %s::jsonb WHERE token = %s",
+            "UPDATE \"LiteLLM_VerificationToken\" SET spend = 99, max_budget = 100, budget_duration = '30d', "
+            "budget_reset_at = %s, metadata = %s::jsonb WHERE token = %s",
             ("2030-01-01T00:00:00", _UNRELATED_METADATA, token),
         )
         write_rows(
-            "UPDATE \"LiteLLM_TeamTable\" SET spend = 99, budget_duration = '30d', budget_reset_at = %s, "
-            "metadata = %s::jsonb WHERE team_id = %s",
+            "UPDATE \"LiteLLM_TeamTable\" SET spend = 99, max_budget = 100, budget_duration = '30d', "
+            "budget_reset_at = %s, metadata = %s::jsonb WHERE team_id = %s",
             ("2030-01-01T00:00:00", _UNRELATED_METADATA, team),
         )
         forged: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "0" * 64}
@@ -851,9 +851,7 @@ async def test_a_metadata_replacement_keeps_the_reset_record_a_reset_wrote_aroun
             await locked.wait()
             other_job: Final = ResetBudgetJob(other.proxy_logging_obj, other, reset_record_secret=lambda: _RESET_SECRET)
             reset: Final = asyncio.create_task(
-                other_job._write_team_reset_updates(
-                    (_RowReset(LiteLLM_TeamTable(team_id=team, budget_reset_at=_NEXT, spend=0.0), 99.0, _CLOSED),)
-                )
+                other_job._write_team_reset_updates((_RowReset(_team_snapshot(team), 99.0, _CLOSED),))
             )
             release.set()
             await asyncio.gather(edit, reset)
