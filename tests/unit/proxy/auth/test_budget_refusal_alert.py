@@ -534,5 +534,5 @@ async def test_async_alert_failure_is_consumed_after_the_denial_and_releases_its
     assert info.user_email == (None if scope == "Team" else caller.user_email)
     assert type(denial.value) is litellm.BudgetExceededError
     assert denial.value.current_cost == 12.0
-    assert "Budget refusal alert delivery failed (RuntimeError)" in caplog.text
+    assert "Budget alert dispatch failed (RuntimeError)" in caplog.text
     assert not _tasks()
